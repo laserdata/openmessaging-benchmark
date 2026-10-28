@@ -25,13 +25,17 @@
     <artifactId>driver-iggy</artifactId>
 
     <properties>
-        <iggy.version>0.9.0</iggy.version>
-        <!-- Versions the SDK was built against. The root dependencyManagement would otherwise downgrade them. -->
-        <iggy.commons.lang3.version>3.20.0</iggy.commons.lang3.version>
+        <iggy.version>0.10.0</iggy.version>
+        <!-- Versions the SDK was built against: commons-lang3 and netty as the SDK pom declares them, and
+             jackson-annotations as its jackson-databind declares it. The root dependencyManagement would otherwise
+             downgrade commons-lang3 and jackson-annotations. A lower netty-transport would pull netty-common,
+             netty-buffer and netty-resolver below the netty-handler and netty-codec of the SDK. Re-check these
+             versions against the SDK pom whenever iggy.version changes. -->
+        <iggy.commons.lang3.version>3.21.0</iggy.commons.lang3.version>
         <iggy.jackson.annotations.version>2.22</iggy.jackson.annotations.version>
         <!-- Same netty line as the SDK. Compile-scope so the driver can build the shared event loop group;
              the SDK declares netty as runtime. Shaded and relocated like the rest of io.netty. -->
-        <iggy.netty.version>4.2.17.Final</iggy.netty.version>
+        <iggy.netty.version>4.2.19.Final</iggy.netty.version>
         <iggy.shade.prefix>io.openmessaging.benchmark.driver.iggy.shaded</iggy.shade.prefix>
         <maven.shade.plugin.version>3.6.0</maven.shade.plugin.version>
     </properties>

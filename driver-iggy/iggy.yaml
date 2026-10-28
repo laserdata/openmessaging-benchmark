@@ -21,9 +21,18 @@ port: 8090
 username: iggy
 password: iggy
 
+# TLS on every connection, off by default. Must match [tcp.tls] enabled of the server. The client
+# checks the server certificate against the host that it dials. The development certificate in
+# core/certs covers DNS:localhost only, so use host: localhost with it. In a cluster, the
+# certificate of each node must also match its cluster.nodes[].ip. tlsCertificate is the PEM CA
+# (or server) certificate to trust, empty for the JVM trust store. Every worker reads the path.
+tls: false
+# tlsCertificate: /path/to/iggy_ca_cert.pem
+
 # Optional bootstrap list, `host:port` entries tried round-robin and fallen through on a
-# failed dial or login. Overrides host/port when non-empty. Every login is redirected to the
-# metadata leader by the SDK, so this only helps a run start when one node is down.
+# failed dial or login. Overrides host/port when non-empty. It only helps a run start when one
+# node is down. In a cluster, the SDK sends each partition request to the primary of the
+# partition, so the load spreads across the replicas, whatever this list holds.
 hosts: []
 
 # Client timeouts. A dropped request is only noticed when requestTimeoutMs elapses.
@@ -40,13 +49,34 @@ retryPolicy: default
 retryMaxRetries: 12
 retryDelayMs: 5000
 
+# A sent batch or offset store whose outcome the SDK cannot establish blocks its partition until
+# the driver settles it. resolve replays it with its original id until the server proves the
+# outcome (no duplicates), for up to uncertainOperationTimeoutMs (0 = until close). abandon drops
+# it at once and counts its batch as failed. The SDK cannot replay a read, so the driver always
+# abandons a lost auto-commit read of consumerPollMode: immediate.
+uncertainOperationPolicy: resolve
+uncertainOperationTimeoutMs: 120000
+
+# Mutations (producer batches, offset stores) and their bytes that one connection keeps active or
+# retained for a replay. A send waits for a free slot. Omit or 0 for the SDK defaults (256, 64 MiB).
+# pendingOperations: 256
+# pendingOperationBytes: 67108864
+
 # Stream holding the benchmark topics. Created when missing.
 streamName: omb
 
 # Options passed at CreateTopic, keyed by server option name; values are strings the server
-# parses. Empty means server defaults (enforce_fsync=false, messages_required_to_save=1024,
-# segment_size=1GiB). See iggy-fsync.yaml for the durable cell.
+# parses. Empty means server defaults (durability=replicated, consumer_offset_durability=replicated,
+# messages_required_to_save=1024, size_of_messages_required_to_save=1MiB, segment_size=1GiB).
+# See iggy-fsync.yaml for the durable cell.
 topicOptions: {}
+
+# Replicas of each partition of a created topic. Omit or 0 for the server default. Do not also set
+# replication_factor in topicOptions.
+# replicationFactor: 3
+
+# Delete the topics this run created when the driver closes. false keeps them and their data.
+deleteTopicsOnClose: true
 
 # A batch becomes ready at producerBatchSize messages, producerBatchBytes bytes of payload,
 # or producerLingerMs after its first message. If sending is blocked, a partial batch can keep filling.
@@ -73,7 +103,26 @@ producerMaxInFlightBatches: 16
 # Maximum number of messages one poll asks for.
 consumerPollSize: 1000
 
-# With consumerAutoCommit: false, polls one consumer may have in flight, at most one per owned
-# partition. 1 is the original one-at-a-time sweep, where a consumer owning P partitions revisits
-# each once per P round trips. Server-cursor mode (consumerAutoCommit: true) always polls serially.
+# deferred: the SDK partition reader reads the owned partitions of one primary with one request,
+# and the server holds it until consumerPollMinCount messages arrive or consumerPollMaxWaitMs ends.
+# immediate: the driver polls each partition and the server answers at once, also with no messages.
+consumerPollMode: deferred
+
+# Deferred polling only. The server refuses a wait above its deferred_poll_max_wait (30 s default).
+consumerPollMaxWaitMs: 5000
+consumerPollMinCount: 1
+# consumerPollMaxBytes: 1048576
+# Reads in flight and undelivered batches. 0 = the larger of 16000 and consumerPollSize.
+# consumerPrefetchMessages: 0
+# consumerPrefetchBytes: 16777216
+# consumerRetryIntervalMs: 1000
+
+# true: the server stores the offset as part of every read. false: the consumer stores the offset
+# of each partition itself, at most once per consumerCommitIntervalMs (0 = after every batch).
+# consumerAutoCommit: true
+# consumerCommitIntervalMs: 0
+
+# Immediate polling with consumerAutoCommit: false only. Polls one consumer can have in flight, at
+# most one per owned partition. 1 is the original one-at-a-time sweep, where a consumer that owns P
+# partitions visits each partition once per P round trips.
 # consumerPollConcurrency: 1

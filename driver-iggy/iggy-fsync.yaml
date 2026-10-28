@@ -12,9 +12,10 @@
 # limitations under the License.
 #
 
-# Same as iggy.yaml, but every topic is created with fsync on every message batch, so a
-# publish acknowledgement means the batch is on disk. Use it for the durability cell next
-# to iggy.yaml's default cell.
+# Same as iggy.yaml, but every topic is created with durability: persisted. Then a publish
+# acknowledgement waits until the batch is on stable storage: on one node after the local fsync,
+# in a replicated group on a quorum of replicas. Use it for the durability cell next to the
+# default cell of iggy.yaml (durability: replicated).
 
 name: Iggy-fsync
 driverClass: io.openmessaging.benchmark.driver.iggy.IggyBenchmarkDriver
@@ -24,6 +25,7 @@ port: 8090
 username: iggy
 password: iggy
 hosts: []
+tls: false
 
 # Netty event loop threads shared by every connection of this worker. Omit for min(8, cores);
 # 0 gives every connection its own single-thread loop (SDK default).
@@ -37,10 +39,10 @@ retryDelayMs: 5000
 
 streamName: omb
 
-# Acknowledgements are durability-gated only when messages_required_to_save is 1.
+# persisted gates every publish acknowledgement on stable storage. messages_required_to_save and
+# size_of_messages_required_to_save only schedule ordinary segment writes. They do not gate it.
 topicOptions:
-  enforce_fsync: "true"
-  messages_required_to_save: "1"
+  durability: "persisted"
 
 producerBatchSize: 1000
 producerBatchBytes: 1048576
@@ -48,3 +50,6 @@ producerLingerMs: 1
 producerMaxInFlightBatches: 16
 
 consumerPollSize: 1000
+consumerPollMode: deferred
+consumerPollMaxWaitMs: 5000
+consumerPollMinCount: 1

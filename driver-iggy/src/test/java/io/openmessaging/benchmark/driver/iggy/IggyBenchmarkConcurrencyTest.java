@@ -14,34 +14,45 @@
 package io.openmessaging.benchmark.driver.iggy;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.openmessaging.benchmark.driver.ConsumerCallback;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.iggy.client.async.ConsumerGroupsClient;
@@ -49,6 +60,8 @@ import org.apache.iggy.client.async.ConsumerOffsetsClient;
 import org.apache.iggy.client.async.MessagesClient;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
@@ -59,6 +72,7 @@ import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.SendMessagesResponse;
+import org.apache.iggy.partition.PartitionContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -616,7 +630,7 @@ class IggyBenchmarkConcurrencyTest {
         fixture.completeNewCommits = true;
 
         invoke(fixture.consumer, "maintainCommits", false);
-        assertEquals(true, field(cursor, "fenced"));
+        assertEquals(true, field(cursor, "revoked"));
         assertEquals(true, field(fixture.consumer, "assignmentStale"));
         fixture.refresh();
 
@@ -638,6 +652,416 @@ class IggyBenchmarkConcurrencyTest {
         assertTrue(((java.util.Queue<?>) field(fixture.consumer, "completions")).isEmpty());
     }
 
+    @Test
+    void uncertainSendIsResolvedAndBlockedBatchesGoOutAgainInOrder() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 3;
+        CompletableFuture<byte[]> resolved = new CompletableFuture<>();
+        when(fixture.client.resolveOperation(anyLong(), any(Duration.class))).thenReturn(resolved);
+        IggyBenchmarkProducer producer = fixture.create();
+        List<CompletableFuture<Void>> messages = new ArrayList<>();
+        for (int index = 1; index <= 3; index++) {
+            messages.add(producer.sendAsync(Optional.of("key"), new byte[] {(byte) index}));
+        }
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 3), fixture.payloads);
+
+        // The SDK fails the queued sends of the lane before it reports the uncertain one.
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        fixture.replies.get(2).completeExceptionally(blocked(7));
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        verify(fixture.client).resolveOperation(eq(7L), any(Duration.class));
+        messages.add(producer.sendAsync(Optional.of("key"), new byte[] {4}));
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 3), fixture.payloads);
+        assertTrue(messages.stream().noneMatch(CompletableFuture::isDone));
+
+        resolved.complete(new byte[0]);
+        messages.get(0).get(1, TimeUnit.SECONDS);
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 3, 2, 3, 4), fixture.payloads);
+        for (int index = 3; index < 6; index++) {
+            fixture.replies.get(index).complete(SendMessagesResponse.empty());
+        }
+        CompletableFuture.allOf(messages.toArray(CompletableFuture[]::new)).get(1, TimeUnit.SECONDS);
+        assertEquals(0L, field(producer, "pendingBytes"));
+        producer.close();
+    }
+
+    @Test
+    void sendThatStaysUncertainIsReplayedAfterAPause() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        when(fixture.client.resolveOperation(anyLong(), any(Duration.class)))
+                .thenReturn(
+                        CompletableFuture.failedFuture(uncertain(7)),
+                        CompletableFuture.completedFuture(new byte[0]));
+        IggyBenchmarkProducer producer = fixture.create();
+        CompletableFuture<Void> message = producer.sendAsync(Optional.empty(), new byte[] {1});
+        runAll(fixture.tasks);
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        assertEquals(1, fixture.timers.size());
+        assertTrue(!message.isDone());
+        fixture.timers.removeFirst().run();
+        message.get(1, TimeUnit.SECONDS);
+        verify(fixture.client, times(2)).resolveOperation(eq(7L), any(Duration.class));
+        verify(fixture.client, never()).abandonOperation(anyLong());
+        producer.close();
+    }
+
+    @Test
+    void resolveAbandonsTheOperationAfterTheUncertainTimeout() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.uncertainOperationTimeoutMs = 1000;
+        when(fixture.client.resolveOperation(anyLong(), any(Duration.class)))
+                .thenReturn(CompletableFuture.failedFuture(uncertain(7)));
+        when(fixture.client.abandonOperation(anyLong()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        IggyBenchmarkProducer producer = fixture.create();
+        CompletableFuture<Void> message = producer.sendAsync(Optional.empty(), new byte[] {1});
+        runAll(fixture.tasks);
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        fixture.clock.addAndGet(TimeUnit.SECONDS.toNanos(2));
+        fixture.timers.removeFirst().run();
+        CompletionException failed = assertThrows(CompletionException.class, message::join);
+        assertEquals(
+                IggyErrorCode.OPERATION_UNCERTAIN,
+                ((IggyOperationException) failed.getCause()).getErrorCode());
+        verify(fixture.client).abandonOperation(7L);
+        assertTrue(fixture.timers.isEmpty());
+        assertEquals(0L, field(producer, "pendingBytes"));
+        producer.close();
+    }
+
+    @Test
+    void abandonPolicyFailsTheUncertainBatchAndSendsTheBlockedOne() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 2;
+        fixture.config.uncertainOperationPolicy = "abandon";
+        when(fixture.client.abandonOperation(anyLong()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        IggyBenchmarkProducer producer = fixture.create();
+        CompletableFuture<Void> first = producer.sendAsync(Optional.of("key"), new byte[] {1});
+        CompletableFuture<Void> second = producer.sendAsync(Optional.of("key"), new byte[] {2});
+        runAll(fixture.tasks);
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        CompletionException failed = assertThrows(CompletionException.class, first::join);
+        assertEquals(
+                IggyErrorCode.OPERATION_UNCERTAIN,
+                ((IggyOperationException) failed.getCause()).getErrorCode());
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 2), fixture.payloads);
+        fixture.replies.get(2).complete(SendMessagesResponse.empty());
+        second.get(1, TimeUnit.SECONDS);
+        verify(fixture.client, never()).resolveOperation(anyLong(), any(Duration.class));
+        verify(fixture.client, times(1)).abandonOperation(7L);
+        producer.close();
+    }
+
+    @Test
+    void batchTakenWhileItsPartitionIsBlockedWaitsBehindTheParkedOnes() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 4;
+        CompletableFuture<byte[]> resolved = new CompletableFuture<>();
+        when(fixture.client.resolveOperation(anyLong(), any(Duration.class))).thenReturn(resolved);
+        IggyBenchmarkProducer producer = fixture.create();
+        List<CompletableFuture<Void>> messages = new ArrayList<>();
+        for (int index = 1; index <= 3; index++) {
+            messages.add(producer.sendAsync(Optional.of("key"), new byte[] {(byte) index}));
+        }
+        runAll(fixture.tasks);
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        fixture.replies.get(2).completeExceptionally(blocked(7));
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        messages.add(producer.sendAsync(Optional.of("key"), new byte[] {4}));
+
+        // The flush thread takes batch 4 as drain() does. The settle ends on the client loop before
+        // the flush thread sends the batch.
+        Semaphore permits = (Semaphore) field(producer, "inFlightPermits");
+        Object taken;
+        synchronized (field(producer, "lock")) {
+            assertTrue(permits.tryAcquire());
+            taken = invoke(producer, "take");
+        }
+        resolved.complete(new byte[0]);
+        if (taken != null) {
+            invoke(producer, "send", taken);
+        }
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 3, 2, 3, 4), fixture.payloads);
+        for (int index = 3; index < 6; index++) {
+            fixture.replies.get(index).complete(SendMessagesResponse.empty());
+        }
+        CompletableFuture.allOf(messages.toArray(CompletableFuture[]::new)).get(1, TimeUnit.SECONDS);
+        assertEquals(4, permits.availablePermits());
+        assertEquals(0L, field(producer, "pendingBytes"));
+        producer.close();
+    }
+
+    @Test
+    void abandonPolicySendsTheBlockedBatchesAgainInOrderAndAbandonsOnce() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 4;
+        fixture.config.uncertainOperationPolicy = "abandon";
+        when(fixture.client.abandonOperation(anyLong()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(null),
+                        CompletableFuture.failedFuture(
+                                new IggyOperationException(IggyErrorCode.OPERATION_NOT_RETAINED, 7L)));
+        IggyBenchmarkProducer producer = fixture.create();
+        List<CompletableFuture<Void>> messages = new ArrayList<>();
+        for (int index = 1; index <= 4; index++) {
+            messages.add(producer.sendAsync(Optional.of("key"), new byte[] {(byte) index}));
+        }
+        runAll(fixture.tasks);
+
+        // The abandon completes at once, while the driver handles the first refusal, and opens the
+        // lane. The client loop relays the other refusals and the uncertain reply after that.
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        fixture.replies.get(2).completeExceptionally(blocked(7));
+        fixture.replies.get(3).completeExceptionally(blocked(7));
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        CompletionException failed = assertThrows(CompletionException.class, messages.get(0)::join);
+        assertEquals(
+                IggyErrorCode.OPERATION_UNCERTAIN,
+                ((IggyOperationException) failed.getCause()).getErrorCode());
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 3, 4, 2, 3, 4), fixture.payloads);
+        for (int index = 4; index < 7; index++) {
+            fixture.replies.get(index).complete(SendMessagesResponse.empty());
+        }
+        CompletableFuture.allOf(messages.subList(1, 4).toArray(CompletableFuture[]::new))
+                .get(1, TimeUnit.SECONDS);
+        verify(fixture.client, times(1)).abandonOperation(7L);
+        assertEquals(0L, field(producer, "pendingBytes"));
+        producer.close();
+    }
+
+    @Test
+    void abandonedPartitionStaysBlockedUntilALateRefusalArrives() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 3;
+        fixture.config.uncertainOperationPolicy = "abandon";
+        when(fixture.client.abandonOperation(anyLong()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        IggyBenchmarkProducer producer = fixture.create();
+        CompletableFuture<Void> first = producer.sendAsync(Optional.of("key"), new byte[] {1});
+        CompletableFuture<Void> second = producer.sendAsync(Optional.of("key"), new byte[] {2});
+        runAll(fixture.tasks);
+
+        // The refusal of batch 2 reaches the driver after the uncertain reply, when the abandon
+        // already opened the lane. Until then, batch 3 waits behind batch 2.
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        CompletableFuture<Void> third = producer.sendAsync(Optional.of("key"), new byte[] {3});
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2), fixture.payloads);
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        CompletionException failed = assertThrows(CompletionException.class, first::join);
+        assertEquals(
+                IggyErrorCode.OPERATION_UNCERTAIN,
+                ((IggyOperationException) failed.getCause()).getErrorCode());
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 2, 3), fixture.payloads);
+        fixture.replies.get(2).complete(SendMessagesResponse.empty());
+        fixture.replies.get(3).complete(SendMessagesResponse.empty());
+        CompletableFuture.allOf(second, third).get(1, TimeUnit.SECONDS);
+        verify(fixture.client, times(1)).abandonOperation(7L);
+        producer.close();
+    }
+
+    @Test
+    void recoveryEndsWhenTheOperationRepliesWithoutUncertainty() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 2;
+        fixture.config.uncertainOperationPolicy = "abandon";
+        when(fixture.client.abandonOperation(anyLong()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        IggyBenchmarkProducer producer = fixture.create();
+        CompletableFuture<Void> first = producer.sendAsync(Optional.of("key"), new byte[] {1});
+        CompletableFuture<Void> second = producer.sendAsync(Optional.of("key"), new byte[] {2});
+        runAll(fixture.tasks);
+
+        // The recovery waits for the reply of every send that the SDK holds for the partition, not
+        // for an OPERATION_UNCERTAIN reply. Any reply of batch 1 ends it.
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        IggyServerException refused =
+                new IggyServerException(IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode());
+        fixture.replies.get(0).completeExceptionally(refused);
+        CompletionException failed = assertThrows(CompletionException.class, first::join);
+        assertSame(refused, failed.getCause());
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 2), fixture.payloads);
+        fixture.replies.get(2).complete(SendMessagesResponse.empty());
+        second.get(1, TimeUnit.SECONDS);
+        assertTrue(((Map<?, ?>) field(producer, "recoveries")).isEmpty());
+        verify(fixture.client, times(1)).abandonOperation(7L);
+        producer.close();
+    }
+
+    @Test
+    void resolveThatFailsAtOnceSendsTheBlockedBatchesAgainInOrder() throws Exception {
+        ProducerFixture fixture = new ProducerFixture();
+        fixture.config.producerMaxInFlightBatches = 4;
+        IllegalStateException notConnected = new IllegalStateException("not connected");
+        when(fixture.client.resolveOperation(anyLong(), any(Duration.class))).thenThrow(notConnected);
+        when(fixture.client.abandonOperation(anyLong()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        IggyBenchmarkProducer producer = fixture.create();
+        List<CompletableFuture<Void>> messages = new ArrayList<>();
+        for (int index = 1; index <= 4; index++) {
+            messages.add(producer.sendAsync(Optional.of("key"), new byte[] {(byte) index}));
+        }
+        runAll(fixture.tasks);
+
+        // The resolve fails at once, so the driver abandons the operation while it handles the
+        // first refusal, as with uncertainOperationPolicy: abandon.
+        fixture.replies.get(1).completeExceptionally(blocked(7));
+        fixture.replies.get(2).completeExceptionally(blocked(7));
+        fixture.replies.get(3).completeExceptionally(blocked(7));
+        fixture.replies.get(0).completeExceptionally(uncertain(7));
+        CompletionException failed = assertThrows(CompletionException.class, messages.get(0)::join);
+        assertSame(notConnected, failed.getCause());
+        runAll(fixture.tasks);
+        assertEquals(List.of(1, 2, 3, 4, 2, 3, 4), fixture.payloads);
+        for (int index = 4; index < 7; index++) {
+            fixture.replies.get(index).complete(SendMessagesResponse.empty());
+        }
+        CompletableFuture.allOf(messages.subList(1, 4).toArray(CompletableFuture[]::new))
+                .get(1, TimeUnit.SECONDS);
+        verify(fixture.client, times(1)).resolveOperation(eq(7L), any(Duration.class));
+        verify(fixture.client, times(1)).abandonOperation(7L);
+        producer.close();
+    }
+
+    @Test
+    void uncertainOffsetStoreHoldsBackTheNextStoreUntilItIsResolved() throws Exception {
+        ConsumerFixture fixture = new ConsumerFixture(1, List.of(0L));
+        CompletableFuture<byte[]> resolved = new CompletableFuture<>();
+        when(fixture.client.resolveOperation(anyLong(), any(Duration.class))).thenReturn(resolved);
+        fixture.refresh();
+        fixture.read(0);
+        assertEquals(List.of(BigInteger.ZERO), fixture.storedOffsets);
+        fixture.commits.get(0).completeExceptionally(uncertain(9));
+        invoke(fixture.consumer, "maintainCommits", false);
+        verify(fixture.client).resolveOperation(eq(9L), any(Duration.class));
+        Object cursor = ((Map<?, ?>) field(fixture.consumer, "cursors")).get(0L);
+        setField(cursor, "commitEligibleNanos", System.nanoTime() - 1);
+        invoke(fixture.consumer, "maintainCommits", false);
+        assertEquals(List.of(BigInteger.ZERO), fixture.storedOffsets);
+
+        resolved.complete(new byte[0]);
+        invoke(fixture.consumer, "maintainCommits", false);
+        assertEquals(List.of(BigInteger.ZERO, BigInteger.ZERO), fixture.storedOffsets);
+        fixture.commits.get(1).complete(null);
+        invoke(fixture.consumer, "maintainCommits", false);
+        assertEquals(false, field(cursor, "dirty"));
+    }
+
+    @Test
+    void lostReadMatchesOnlyTheFailuresOfABlockingRead() {
+        assertEquals(
+                OptionalLong.of(21L), UncertainOperations.lostRead(new ExecutionException(lostRead(21))));
+        assertEquals(
+                OptionalLong.of(22L),
+                UncertainOperations.lostRead(
+                        new CompletionException(
+                                new IggyOperationException(IggyErrorCode.PARTITION_LANE_BLOCKED, 22L, 4L))));
+        assertEquals(OptionalLong.empty(), UncertainOperations.lostRead(uncertain(23)));
+        assertEquals(OptionalLong.empty(), UncertainOperations.lostRead(blocked(24)));
+        // Without an operation id there is nothing to abandon.
+        assertEquals(
+                OptionalLong.empty(),
+                UncertainOperations.lostRead(
+                        new IggyServerException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode())));
+        // A read cannot be replayed, so the settle path of mutations does not take it.
+        assertEquals(OptionalLong.empty(), UncertainOperations.blockingOperation(lostRead(21)));
+    }
+
+    @Test
+    void serverCursorPollAbandonsALostReadBeforeItPollsAgain() throws Exception {
+        ServerCursorFixture fixture =
+                new ServerCursorFixture(
+                        List.of(failedPoll(lostRead(11)), CompletableFuture.completedFuture(polled(0, 5))));
+        fixture.consumer.start();
+        assertTrue(fixture.delivered.await(5, TimeUnit.SECONDS));
+        assertEquals(
+                List.of(ServerCursorFixture.POLL, "abandon 11", ServerCursorFixture.POLL),
+                fixture.eventsBeforeDelivery());
+        fixture.consumer.close();
+    }
+
+    @Test
+    void serverCursorPollAbandonsTheReadThatBlocksItsPartition() throws Exception {
+        ServerCursorFixture fixture =
+                new ServerCursorFixture(
+                        List.of(
+                                failedPoll(
+                                        new IggyOperationException(IggyErrorCode.PARTITION_LANE_BLOCKED, 12L, 3L)),
+                                CompletableFuture.completedFuture(polled(3, 0))));
+        fixture.consumer.start();
+        assertTrue(fixture.delivered.await(5, TimeUnit.SECONDS));
+        assertEquals(
+                List.of(ServerCursorFixture.POLL, "abandon 12", ServerCursorFixture.POLL),
+                fixture.eventsBeforeDelivery());
+        fixture.consumer.close();
+    }
+
+    @Test
+    void serverCursorPollAbandonsNothingForOtherFailures() throws Exception {
+        ServerCursorFixture fixture =
+                new ServerCursorFixture(
+                        List.of(
+                                failedPoll(new IggyServerException(IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode())),
+                                failedPoll(uncertain(13)),
+                                CompletableFuture.completedFuture(polled(0, 0))));
+        fixture.consumer.start();
+        assertTrue(fixture.delivered.await(5, TimeUnit.SECONDS));
+        verify(fixture.client, never()).abandonOperation(anyLong());
+        fixture.consumer.close();
+    }
+
+    @Test
+    void serverCursorPollGoesOnAfterAFailedAbandon() throws Exception {
+        ServerCursorFixture fixture =
+                new ServerCursorFixture(
+                        List.of(
+                                failedPoll(lostRead(14)),
+                                failedPoll(lostRead(15)),
+                                CompletableFuture.completedFuture(polled(0, 0))));
+        when(fixture.client.abandonOperation(14L))
+                .thenReturn(
+                        CompletableFuture.failedFuture(
+                                new IggyOperationException(IggyErrorCode.OPERATION_NOT_RETAINED, 14L)));
+        when(fixture.client.abandonOperation(15L)).thenThrow(new IllegalStateException("closing"));
+        fixture.consumer.start();
+        assertTrue(fixture.delivered.await(5, TimeUnit.SECONDS));
+        verify(fixture.client).abandonOperation(14L);
+        verify(fixture.client).abandonOperation(15L);
+        fixture.consumer.close();
+    }
+
+    private static IggyOperationException lostRead(long operationId) {
+        return new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, operationId);
+    }
+
+    private static CompletableFuture<PolledMessages> failedPoll(Throwable error) {
+        return CompletableFuture.failedFuture(error);
+    }
+
+    private static IggyOperationException uncertain(long operationId) {
+        return new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, operationId);
+    }
+
+    private static IggyOperationException blocked(long operationId) {
+        return new IggyOperationException(IggyErrorCode.LANE_BLOCKED, operationId);
+    }
+
+    private static void runAll(Deque<Runnable> tasks) {
+        while (!tasks.isEmpty()) {
+            tasks.removeFirst().run();
+        }
+    }
+
     private static PolledMessages polled(long partition, long offset) {
         MessageHeader header =
                 new MessageHeader(
@@ -650,7 +1074,8 @@ class IggyBenchmarkConcurrencyTest {
                         1L,
                         BigInteger.ZERO);
         Message message = Message.of(header, new byte[] {(byte) offset}, null);
-        return new PolledMessages(partition, BigInteger.valueOf(offset), 1L, List.of(message));
+        return new PolledMessages(
+                partition, BigInteger.valueOf(offset), 1L, List.of(message), PartitionContext.EMPTY);
     }
 
     private static Object field(Object target, String name) throws Exception {
@@ -826,6 +1251,80 @@ class IggyBenchmarkConcurrencyTest {
             invoke(consumer, "issuePolls");
             polls.get(polls.size() - 1).complete(polled(0, offset));
             invoke(consumer, "awaitCompletion");
+        }
+    }
+
+    /**
+     * A consumer with {@code consumerAutoCommit: true}, which polls with the server cursor on its own
+     * thread. Each poll takes the next reply of the script. After the script, a poll waits until
+     * close interrupts it.
+     */
+    private static final class ServerCursorFixture {
+        /** The event of a server-cursor poll: no partition, and the server stores the offset. */
+        static final String POLL = "poll Optional.empty autoCommit=true";
+
+        /** The event of a message given to the benchmark. */
+        static final String DELIVER = "deliver";
+
+        final AsyncIggyTcpClient client = mock(AsyncIggyTcpClient.class);
+        final MessagesClient messages = mock(MessagesClient.class);
+        final ConsumerGroupsClient groups = mock(ConsumerGroupsClient.class);
+        final List<String> events = new CopyOnWriteArrayList<>();
+        final CountDownLatch delivered = new CountDownLatch(1);
+        final IggyBenchmarkConsumer consumer;
+
+        ServerCursorFixture(List<CompletableFuture<PolledMessages>> replies) {
+            Deque<CompletableFuture<PolledMessages>> script = new ConcurrentLinkedDeque<>(replies);
+            IggyConfig config = new IggyConfig();
+            config.consumerAutoCommit = true;
+            when(client.messages()).thenReturn(messages);
+            when(client.consumerGroups()).thenReturn(groups);
+            when(client.close()).thenReturn(CompletableFuture.completedFuture(null));
+            when(client.abandonOperation(anyLong()))
+                    .thenAnswer(
+                            call -> {
+                                events.add("abandon " + call.getArgument(0));
+                                return CompletableFuture.completedFuture(null);
+                            });
+            when(groups.leaveConsumerGroup(any(), any(), any()))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+            when(messages.pollMessages(
+                            any(StreamId.class),
+                            any(TopicId.class),
+                            any(),
+                            any(),
+                            any(),
+                            anyLong(),
+                            anyBoolean()))
+                    .thenAnswer(
+                            call -> {
+                                events.add("poll " + call.getArgument(2) + " autoCommit=" + call.getArgument(6));
+                                CompletableFuture<PolledMessages> reply = script.pollFirst();
+                                return reply == null ? new CompletableFuture<PolledMessages>() : reply;
+                            });
+            ConsumerCallback callback = mock(ConsumerCallback.class);
+            doAnswer(
+                            call -> {
+                                events.add(DELIVER);
+                                delivered.countDown();
+                                return null;
+                            })
+                    .when(callback)
+                    .messageReceived(any(byte[].class), anyLong());
+            consumer =
+                    new IggyBenchmarkConsumer(client, STREAM, TOPIC, ConsumerId.of(1L), 1, config, callback);
+        }
+
+        /**
+         * The events before the first delivery. After start, only the poll thread adds events, so after
+         * the delivery this prefix no longer changes. The copy keeps a later poll from changing the
+         * list while the caller reads it.
+         *
+         * @return the events in order, without the delivery
+         */
+        List<String> eventsBeforeDelivery() {
+            List<String> snapshot = List.copyOf(events);
+            return snapshot.subList(0, snapshot.indexOf(DELIVER));
         }
     }
 }

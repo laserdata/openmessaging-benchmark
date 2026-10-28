@@ -27,7 +27,6 @@ import io.openmessaging.benchmark.driver.BenchmarkProducer;
 import io.openmessaging.benchmark.driver.ConsumerCallback;
 import java.io.File;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -48,10 +47,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.stats.StatsLogger;
+import org.apache.iggy.client.async.reader.PartitionReader;
+import org.apache.iggy.client.async.reader.PartitionReaderBuilder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientBuilder;
+import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.config.RetryPolicy;
+import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyConflictException;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
@@ -59,8 +63,8 @@ import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.stream.StreamDetails;
-import org.apache.iggy.topic.CompressionAlgorithm;
 import org.apache.iggy.topic.TopicDetails;
+import org.apache.iggy.topic.TopicOptionKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,13 +74,14 @@ import org.slf4j.LoggerFactory;
  * <p>One admin connection manages the stream and the topics. Every producer and every consumer gets
  * its own connection, because a VSR session (and with it consumer group membership) is bound to one
  * connection.
+ *
+ * <p>A consumer reads with deferred polling by default ({@link IggyReaderConsumer}). {@code
+ * consumerPollMode: immediate} selects the driver's own poll loop ({@link IggyBenchmarkConsumer}),
+ * whose polls the server answers at once.
  */
 public class IggyBenchmarkDriver implements BenchmarkDriver {
 
     private static final Logger log = LoggerFactory.getLogger(IggyBenchmarkDriver.class);
-    // Mirrors IggyError::ConsumerGroupPartitionNotOwned in the server. The SDK's IggyErrorCode has
-    // no entry for it yet, so the raw code is matched.
-    private static final int CONSUMER_GROUP_PARTITION_NOT_OWNED = 5009;
 
     private static final ObjectMapper mapper =
             new ObjectMapper(new YAMLFactory())
@@ -106,17 +111,20 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
     private final List<String> createdTopics = Collections.synchronizedList(new ArrayList<>());
     private final List<IggyBenchmarkProducer> producers =
             Collections.synchronizedList(new ArrayList<>());
-    private final List<IggyBenchmarkConsumer> consumers =
-            Collections.synchronizedList(new ArrayList<>());
+    private final List<BenchmarkConsumer> consumers = Collections.synchronizedList(new ArrayList<>());
 
     @Override
     public void initialize(File configurationFile, StatsLogger statsLogger) throws IOException {
-        config = mapper.readValue(configurationFile, IggyConfig.class);
-        long maxPendingBytes = config.resolvedMaxPendingBytes();
-        if (config.producerFlushThreads < 1 || config.consumerPollConcurrency < 1) {
-            throw new IllegalArgumentException(
-                    "Producer flush threads and consumer poll concurrency must be positive");
+        config = readConfig(configurationFile);
+        config.validate();
+        List<String> ignoredPollKeys = config.inactivePollKeys();
+        if (!ignoredPollKeys.isEmpty()) {
+            log.warn(
+                    "consumerPollMode {} ignores {}: these keys apply only to the other poll mode",
+                    config.pollMode(),
+                    ignoredPollKeys);
         }
+        long maxPendingBytes = config.resolvedMaxPendingBytes();
         if (maxPendingBytes == 0) {
             log.warn(
                     "Producer byte backpressure is disabled (producerMaxPendingBytes={},"
@@ -154,30 +162,74 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
         admin = connect().join();
         ensureStream();
         log.info(
-                "Iggy driver initialized: endpoints={} ioThreads={} stream={} connectionTimeoutMs={}"
-                        + " requestTimeoutMs={} retryPolicy={} topicOptions={} batchSize={} batchBytes={}"
+                "Iggy driver initialized: endpoints={} {} ioThreads={} stream={} connectionTimeoutMs={}"
+                        + " requestTimeoutMs={} retryPolicy={} uncertainOperationPolicy={}"
+                        + " uncertainOperationTimeoutMs={} pendingOperations={} pendingOperationBytes={}"
+                        + " topicOptions={} replicationFactor={} deleteTopicsOnClose={}"
+                        + " batchSize={} batchBytes={}"
                         + " lingerMs={} maxInFlightBatches={} maxPendingBytes={} flushThreads={}"
-                        + " pollSize={} configuredPollConcurrency={} effectivePollConcurrency={}"
-                        + " autoCommit={}"
-                        + " commitIntervalMs={}",
+                        + " pollMode={} pollSize={} autoCommit={} commitIntervalMs={} {}",
                 endpoints,
+                tlsSettings(config),
                 config.ioThreads,
                 config.streamName,
                 config.connectionTimeoutMs,
                 config.requestTimeoutMs,
                 config.retryPolicy,
+                config.uncertainOperationPolicy,
+                config.uncertainOperationTimeoutMs,
+                config.pendingOperations == 0 ? "default" : config.pendingOperations,
+                config.pendingOperationBytes == 0 ? "default" : config.pendingOperationBytes,
                 config.topicOptions,
+                config.replicationFactor == 0 ? "default" : config.replicationFactor,
+                config.deleteTopicsOnClose,
                 config.producerBatchSize,
                 config.producerBatchBytes,
                 config.producerLingerMs,
                 config.producerMaxInFlightBatches,
                 maxPendingBytes,
                 config.producerFlushThreads,
+                config.pollMode(),
                 config.consumerPollSize,
-                config.consumerPollConcurrency,
-                config.effectiveConsumerPollConcurrency(),
                 config.consumerAutoCommit,
-                config.consumerCommitIntervalMs);
+                config.consumerCommitIntervalMs,
+                pollModeSettings(config));
+    }
+
+    /**
+     * The TLS settings for the start-up log. TLS changes throughput and latency, so the log shows
+     * whether a run was encrypted.
+     *
+     * @param config the driver settings
+     * @return {@code tls=false}, or {@code tls=true} with the trusted file or {@code jvm-default}
+     */
+    private static String tlsSettings(IggyConfig config) {
+        if (!config.tls) {
+            return "tls=false";
+        }
+        return "tls=true tlsCertificate="
+                + (config.hasTlsCertificate() ? config.tlsCertificate : "jvm-default");
+    }
+
+    private static String pollModeSettings(IggyConfig config) {
+        if (config.pollMode() == IggyConfig.PollMode.IMMEDIATE) {
+            return "configuredPollConcurrency="
+                    + config.consumerPollConcurrency
+                    + " effectivePollConcurrency="
+                    + config.effectiveConsumerPollConcurrency();
+        }
+        return "pollMaxWaitMs="
+                + config.consumerPollMaxWaitMs
+                + " pollMinCount="
+                + config.consumerPollMinCount
+                + " pollMaxBytes="
+                + config.consumerPollMaxBytes
+                + " prefetchMessages="
+                + (config.consumerPrefetchMessages == 0 ? "default" : config.consumerPrefetchMessages)
+                + " prefetchBytes="
+                + config.consumerPrefetchBytes
+                + " retryIntervalMs="
+                + config.consumerRetryIntervalMs;
     }
 
     /**
@@ -197,6 +249,10 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
         }
         return new MultiThreadIoEventLoopGroup(
                 config.ioThreads, new DefaultThreadFactory("iggy-io", true), NioIoHandler.newFactory());
+    }
+
+    static IggyConfig readConfig(File file) throws IOException {
+        return mapper.readValue(file, IggyConfig.class);
     }
 
     static List<Endpoint> endpoints(IggyConfig config) {
@@ -235,6 +291,14 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
         if (config.topicOptions != null) {
             config.topicOptions.forEach((key, value) -> options.put(key, HeaderValue.fromString(value)));
         }
+        if (config.replicationFactor > 0) {
+            String key = TopicOptionKey.REPLICATION_FACTOR.value();
+            if (options.containsKey(key)) {
+                throw new IllegalArgumentException(
+                        "Set either replicationFactor or topicOptions." + key + ", not both");
+            }
+            options.put(key, HeaderValue.fromUint32(config.replicationFactor));
+        }
         return Collections.unmodifiableMap(options);
     }
 
@@ -270,11 +334,26 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
                         .host(endpoint.host())
                         .port(endpoint.port())
                         .credentials(config.username, config.password)
+                        .tls(config.tls)
+                        .tlsCertificate(config.tlsCertificate)
                         .connectionTimeout(Duration.ofMillis(config.connectionTimeoutMs))
                         .requestTimeout(Duration.ofMillis(config.requestTimeoutMs));
         retryPolicy.ifPresent(builder::retryPolicy);
+        if (config.pendingOperations > 0 || config.pendingOperationBytes > 0) {
+            builder.pendingOperations(
+                    config.pendingOperations > 0
+                            ? config.pendingOperations
+                            : ConsensusSession.DEFAULT_MAX_PENDING_OPERATIONS,
+                    config.pendingOperationBytes > 0
+                            ? config.pendingOperationBytes
+                            : ConsensusSession.DEFAULT_MAX_PENDING_OPERATION_BYTES);
+        }
         if (ioGroup != null) {
             builder.eventLoopGroup(ioGroup);
+        } else {
+            // The connection owns its event loop. Without this, every close waits for Netty's 2 s
+            // quiet period, one connection after the other when the driver closes.
+            builder.shutdownQuietPeriod(Duration.ZERO);
         }
         return builder.buildAndLogin();
     }
@@ -318,14 +397,7 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
     public CompletableFuture<Void> createTopic(String topic, int partitions) {
         return admin
                 .topics()
-                .createTopic(
-                        streamId,
-                        (long) partitions,
-                        CompressionAlgorithm.None,
-                        BigInteger.ZERO,
-                        BigInteger.ZERO,
-                        topic,
-                        topicOptions)
+                .createTopic(streamId, topic, partitions, topicOptions)
                 .thenAccept(
                         details -> {
                             createdTopics.add(topic);
@@ -384,6 +456,25 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
 
     private CompletableFuture<BenchmarkConsumer> openConsumer(
             AsyncIggyTcpClient client, TopicId topicId, ConsumerId groupId, ConsumerCallback callback) {
+        if (config.pollMode() == IggyConfig.PollMode.DEFERRED) {
+            return ensureConsumerGroup(client, topicId, groupId)
+                    .thenCompose(ignored -> openReader(client, topicId, groupId))
+                    .thenApply(
+                            reader -> {
+                                IggyReaderConsumer consumer =
+                                        new IggyReaderConsumer(
+                                                client,
+                                                IggyReaderConsumer.Reader.of(reader),
+                                                streamId,
+                                                topicId,
+                                                groupId,
+                                                config,
+                                                callback);
+                                consumers.add(consumer);
+                                consumer.start();
+                                return consumer;
+                            });
+        }
         return ensureConsumerGroup(client, topicId, groupId)
                 .thenCompose(
                         ignored -> client.consumerGroups().joinConsumerGroup(streamId, topicId, groupId))
@@ -397,6 +488,31 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
                             consumer.start();
                             return consumer;
                         });
+    }
+
+    /**
+     * Starts a deferred reader of the group. The reader joins the group itself and leaves it when it
+     * closes.
+     *
+     * @param client the connection of the consumer
+     * @param topicId the topic to read
+     * @param groupId the consumer group to join
+     * @return the started reader, or the failure of its settings or of the join
+     */
+    private CompletableFuture<PartitionReader> openReader(
+            AsyncIggyTcpClient client, TopicId topicId, ConsumerId groupId) {
+        try {
+            PartitionReaderBuilder builder =
+                    client
+                            .reader(streamId, topicId, Consumer.group(groupId))
+                            .options(config.consumerPollOptions())
+                            .prefetchMessages(config.consumerPrefetchMessages)
+                            .prefetchBytes(config.consumerPrefetchBytes)
+                            .retryInterval(Duration.ofMillis(config.consumerRetryIntervalMs));
+            return builder.build();
+        } catch (RuntimeException error) {
+            return CompletableFuture.failedFuture(error);
+        }
     }
 
     private CompletableFuture<Void> ensureConsumerGroup(
@@ -453,7 +569,7 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
         for (IggyBenchmarkProducer producer : new ArrayList<>(producers)) {
             closeQuietly(producer, "producer");
         }
-        for (IggyBenchmarkConsumer consumer : new ArrayList<>(consumers)) {
+        for (BenchmarkConsumer consumer : new ArrayList<>(consumers)) {
             closeQuietly(consumer, "consumer");
         }
         if (lingerExecutor != null) {
@@ -464,13 +580,17 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
             flushExecutor.shutdownNow();
         }
         if (admin != null) {
-            for (String topic : new ArrayList<>(createdTopics)) {
-                awaitQuietly(
-                        admin
-                                .topics()
-                                .deleteTopic(streamId, TopicId.of(topic))
-                                .thenRun(() -> log.info("Deleted topic {}", topic)),
-                        "deleting topic " + topic);
+            if (config.deleteTopicsOnClose) {
+                for (String topic : new ArrayList<>(createdTopics)) {
+                    awaitQuietly(
+                            admin
+                                    .topics()
+                                    .deleteTopic(streamId, TopicId.of(topic))
+                                    .thenRun(() -> log.info("Deleted topic {}", topic)),
+                            "deleting topic " + topic);
+                }
+            } else if (!createdTopics.isEmpty()) {
+                log.info("Keeping {} topics (deleteTopicsOnClose: false)", createdTopics.size());
             }
             awaitQuietly(admin.close(), "closing admin connection");
         }
@@ -528,7 +648,7 @@ public class IggyBenchmarkDriver implements BenchmarkDriver {
      */
     static boolean isNotOwned(Throwable error) {
         return unwrap(error) instanceof IggyServerException server
-                && server.getRawErrorCode() == CONSUMER_GROUP_PARTITION_NOT_OWNED;
+                && server.getRawErrorCode() == IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode();
     }
 
     static Throwable unwrap(Throwable error) {

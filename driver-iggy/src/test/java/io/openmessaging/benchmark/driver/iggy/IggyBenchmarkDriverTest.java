@@ -41,14 +41,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 @EnabledIfEnvironmentVariable(named = "IGGY_DRIVER_TEST_PORT", matches = "[0-9]+")
 class IggyBenchmarkDriverTest {
     @TempDir Path directory;
 
-    @Test
+    @ParameterizedTest(name = "{0} polling, autoCommit {1}")
+    @CsvSource({"deferred, false", "deferred, true", "immediate, false", "immediate, true"})
     @Timeout(60)
-    void concurrentProducersAndConsumerDeliverAndCommitEveryMessage() throws Exception {
+    void concurrentProducersAndConsumerDeliverAndCommitEveryMessage(
+            String pollMode, boolean autoCommit) throws Exception {
         int port = Integer.parseInt(System.getenv("IGGY_DRIVER_TEST_PORT"));
         String stream = "driver-validation-" + UUID.randomUUID();
         String topic = "messages";
@@ -62,7 +66,11 @@ class IggyBenchmarkDriverTest {
                         + stream
                         + "\nioThreads: 2\nproducerFlushThreads: 2"
                         + "\nproducerBatchSize: 8\nproducerLingerMs: 1\nproducerMaxInFlightBatches: 5"
-                        + "\nconsumerAutoCommit: false\nconsumerPollConcurrency: 4\nconsumerCommitIntervalMs: 10\n");
+                        + "\nconsumerPollMode: "
+                        + pollMode
+                        + "\nconsumerAutoCommit: "
+                        + autoCommit
+                        + "\nconsumerPollConcurrency: 4\nconsumerCommitIntervalMs: 10\n");
         int count = 256;
         CountDownLatch received = new CountDownLatch(count);
         Set<Integer> unique = ConcurrentHashMap.newKeySet();
@@ -120,6 +128,42 @@ class IggyBenchmarkDriverTest {
                     committed += offset.orElseThrow().storedOffset().longValueExact() + 1;
                 }
                 assertEquals(count, committed);
+            } finally {
+                probe.close().get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void shippedFsyncFileCreatesPersistedTopic() throws Exception {
+        int port = Integer.parseInt(System.getenv("IGGY_DRIVER_TEST_PORT"));
+        String stream = "driver-fsync-" + UUID.randomUUID();
+        String topic = "messages";
+        String shipped = Files.readString(Path.of("iggy-fsync.yaml"));
+        assertTrue(shipped.contains("port: 8090") && shipped.contains("streamName: omb"));
+        Path configuration = directory.resolve("fsync.yaml");
+        Files.writeString(
+                configuration,
+                shipped
+                        .replace("port: 8090", "port: " + port)
+                        .replace("streamName: omb", "streamName: " + stream));
+        try (IggyBenchmarkDriver driver = new IggyBenchmarkDriver()) {
+            driver.initialize(configuration.toFile(), mock(StatsLogger.class));
+            driver.createTopic(topic, 1).get(10, TimeUnit.SECONDS);
+            var probe = AsyncIggyTcpClient.builder().host("127.0.0.1").port(port).build();
+            try {
+                probe
+                        .connect()
+                        .thenCompose(ignored -> probe.users().login("iggy", "iggy"))
+                        .get(5, TimeUnit.SECONDS);
+                var details =
+                        probe
+                                .topics()
+                                .getTopic(StreamId.of(stream), TopicId.of(topic))
+                                .get(5, TimeUnit.SECONDS)
+                                .orElseThrow();
+                assertEquals("persisted", IggyBenchmarkDriver.effectiveOptions(details).get("durability"));
             } finally {
                 probe.close().get(5, TimeUnit.SECONDS);
             }

@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -49,9 +50,11 @@ import org.slf4j.LoggerFactory;
  * <p>Two offset modes. With {@code consumerAutoCommit: true} every poll uses the server-side cursor
  * ({@link PollingStrategy#next()}) and asks the server to store the group offset after the poll. On
  * a replicated topic that store is one consensus operation per non-empty poll, on top of the
- * produce batch it acknowledges. With {@code consumerAutoCommit: false} the consumer keeps its own
- * cursor per owned partition, polls by explicit offset, and stores the offset itself: after every
- * non-empty poll when {@code consumerCommitIntervalMs} is 0 (the shape of the Kafka driver's {@code
+ * produce batch it acknowledges. Such a poll whose reply is lost blocks its partition in the SDK.
+ * The SDK cannot replay a read, so the consumer abandons the poll at once, see {@link
+ * #abandonLostRead}. With {@code consumerAutoCommit: false} the consumer keeps its own cursor per
+ * owned partition, polls by explicit offset, and stores the offset itself: after every non-empty
+ * poll when {@code consumerCommitIntervalMs} is 0 (the shape of the Kafka driver's {@code
  * commitAsync}), or at most once per interval per partition otherwise, plus once on close. The
  * owned partitions come from the sync-consumer-group command, which the server answers for the
  * calling connection. They are re-read every few seconds, after any poll failure and after a fenced
@@ -91,6 +94,7 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
     private final boolean autoCommit;
     private final long commitIntervalNanos;
     private final long settleTimeoutNanos;
+    private final UncertainOperations uncertainOperations;
     private final ConsumerCallback callback;
     private final Thread pollThread;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -166,6 +170,9 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
         this.commitIntervalNanos =
                 TimeUnit.MILLISECONDS.toNanos(Math.max(0, config.consumerCommitIntervalMs));
         this.settleTimeoutNanos = settleTimeoutNanos;
+        this.uncertainOperations =
+                new UncertainOperations(
+                        client, config, UncertainOperations.RESOLVE_LATER, System::nanoTime, closed::get);
         this.callback = callback;
         this.pollThread = new Thread(this::pollLoop, "iggy-consumer-" + topicId + "-" + groupId);
         this.pollThread.setDaemon(true);
@@ -183,8 +190,8 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
         }
     }
 
-    // The server picks the partition among the ones this member owns, reads from the
-    // stored group offset and stores the new one after the poll.
+    // The SDK picks the next partition among the ones this member owns. The server reads from
+    // the stored group offset and stores the new one after the poll.
     private void pollWithServerCursor() {
         long emptyPolls = 0;
         while (!closed.get()) {
@@ -219,9 +226,51 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
                     return;
                 }
                 logPollFailure(e);
+                abandonLostRead(e);
                 LockSupport.parkNanos(ERROR_BACKOFF_NANOS);
             }
         }
+    }
+
+    /**
+     * Abandons the auto-commit poll that blocks a partition, when the failure names one.
+     *
+     * <p>The SDK keeps a poll that stores its offset and whose reply was lost ({@code
+     * FETCH_PROGRESS_UNCERTAIN}). It then refuses every later poll of that partition with {@code
+     * PARTITION_LANE_BLOCKED}, also after a reconnect, until the operation is abandoned. The SDK
+     * cannot replay a read, so the consumer abandons it at once, with both values of {@code
+     * uncertainOperationPolicy}. The server can have stored the offset of that poll, and then its
+     * messages are not delivered.
+     *
+     * @param error the failure of a server-cursor poll
+     */
+    private void abandonLostRead(Throwable error) {
+        OptionalLong operation = UncertainOperations.lostRead(error);
+        if (operation.isEmpty()) {
+            return;
+        }
+        long operationId = operation.getAsLong();
+        try {
+            client.abandonOperation(operationId).join();
+        } catch (RuntimeException failure) {
+            // OPERATION_NOT_RETAINED: the client keeps nothing of the operation, so it blocks
+            // nothing. After any other failure, the next poll of the partition fails again.
+            log.warn(
+                    "Consumer group {} on {}/{}: abandoning poll operation {} failed: {}",
+                    groupId,
+                    streamId,
+                    topicId,
+                    Long.toUnsignedString(operationId),
+                    IggyBenchmarkDriver.unwrap(failure).toString());
+            return;
+        }
+        log.warn(
+                "Consumer group {} on {}/{}: abandoned poll operation {} whose reply was lost. If the"
+                        + " server stored its offset, its messages are not delivered",
+                groupId,
+                streamId,
+                topicId,
+                Long.toUnsignedString(operationId));
     }
 
     /**
@@ -496,11 +545,11 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
         Optional<ConsumerGroupAssignment> assignment =
                 client.consumerGroups().syncConsumerGroup(streamId, topicId, groupId).get();
         List<Long> mine = assignment.map(a -> List.copyOf(a.partitions())).orElse(List.of());
-        // A fenced cursor goes too, even when the partition is listed again: the server refused
+        // A revoked cursor goes too, even when the partition is listed again: the server refused
         // its offset, so its position is stale and a fresh cursor re-reads the stored one.
         List<Map.Entry<Long, Cursor>> revoked =
                 cursors.entrySet().stream()
-                        .filter(entry -> entry.getValue().fenced || !mine.contains(entry.getKey()))
+                        .filter(entry -> entry.getValue().revoked || !mine.contains(entry.getKey()))
                         .toList();
         if (!settleCommits(revoked, System.nanoTime() + settleTimeoutNanos)) {
             if (Thread.currentThread().isInterrupted()) {
@@ -580,7 +629,7 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
                 // The coordinator moved the partition to another member, so this member's offset
                 // is refused for good and a retry cannot succeed. The next refresh drops the
                 // cursor and the new owner replays from the last stored offset.
-                cursor.fenced = true;
+                cursor.revoked = true;
                 assignmentStale = true;
                 log.warn(
                         "Consumer group {} on {}/{}: partition {} was reassigned before offset {} was"
@@ -593,6 +642,7 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
             } else {
                 cursor.commitEligibleNanos = System.nanoTime() + ERROR_BACKOFF_NANOS;
                 logCommitFailure(partition, BigInteger.valueOf(cursor.committingOffset), error);
+                settleBlocker(partition, cursor, error);
             }
         }
         cursor.commit = null;
@@ -600,9 +650,16 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
 
     private void maybeCommit(long partition, Cursor cursor, boolean force) {
         completeCommit(partition, cursor);
+        if (cursor.blocker != null) {
+            if (!cursor.blocker.isDone()) {
+                return;
+            }
+            // The cursor stayed dirty, so the store below sends the latest offset again.
+            cursor.blocker = null;
+        }
         long now = System.nanoTime();
         if (cursor.commit != null
-                || cursor.fenced
+                || cursor.revoked
                 || !cursor.dirty
                 || now - cursor.commitEligibleNanos < 0
                 || (!force
@@ -625,7 +682,39 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
         } catch (RuntimeException error) {
             cursor.commitEligibleNanos = System.nanoTime() + ERROR_BACKOFF_NANOS;
             logCommitFailure(partition, BigInteger.valueOf(cursor.committingOffset), error);
+            settleBlocker(partition, cursor, error);
         }
+    }
+
+    /**
+     * Starts to settle the operation that blocks the offset stores of the partition, when the failure
+     * names one. No store goes out until it is settled, because the SDK would refuse it with {@code
+     * LANE_BLOCKED}.
+     *
+     * @param partition the partition of the cursor
+     * @param cursor the cursor whose store failed
+     * @param error the failure of the store
+     */
+    private void settleBlocker(long partition, Cursor cursor, Throwable error) {
+        OptionalLong operation = UncertainOperations.blockingOperation(error);
+        if (operation.isEmpty() || cursor.blocker != null) {
+            return;
+        }
+        long operationId = operation.getAsLong();
+        long started = System.nanoTime();
+        cursor.blocker = uncertainOperations.settle(operationId, started);
+        cursor.blocker.whenComplete(
+                (ignored, settled) ->
+                        log.warn(
+                                "Consumer group {} on {}/{}: offset store operation {} of partition {} {} after"
+                                        + " {} ms",
+                                groupId,
+                                streamId,
+                                topicId,
+                                Long.toUnsignedString(operationId),
+                                partition,
+                                settled == null ? "committed" : "ended with " + IggyBenchmarkDriver.unwrap(settled),
+                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
     }
 
     private void maintainCommits(boolean force) {
@@ -636,7 +725,7 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
 
     /**
      * Stores the latest offset of every given cursor and waits until each store is acknowledged,
-     * issuing another store whenever a reply lands with the cursor already ahead of it. A fenced
+     * issuing another store whenever a reply lands with the cursor already ahead of it. A revoked
      * cursor counts as settled: the server will not take its offset.
      *
      * @param entries the cursors to settle, keyed by partition
@@ -662,7 +751,7 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
     }
 
     private static boolean unsettled(Cursor cursor) {
-        return cursor.commit != null || (cursor.dirty && !cursor.fenced);
+        return cursor.commit != null || (cursor.dirty && !cursor.revoked);
     }
 
     private static List<Long> unsettledPartitions(Iterable<Map.Entry<Long, Cursor>> entries) {
@@ -757,10 +846,16 @@ public class IggyBenchmarkConsumer implements BenchmarkConsumer {
         CompletableFuture<Void> commit;
 
         /**
+         * Set while the operation that blocks this partition's offset stores is settled, see {@link
+         * UncertainOperations}. No store goes out until it is done.
+         */
+        CompletableFuture<Void> blocker;
+
+        /**
          * Set when the server refused this member's offset because another member owns the partition
          * now. Nothing more can be stored; the next assignment refresh drops the cursor.
          */
-        boolean fenced;
+        boolean revoked;
 
         /**
          * When this partition may be polled again. Set after an empty or failed reply so one quiet
