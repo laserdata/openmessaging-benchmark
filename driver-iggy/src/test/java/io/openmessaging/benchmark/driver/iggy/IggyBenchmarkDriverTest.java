@@ -136,17 +136,17 @@ class IggyBenchmarkDriverTest {
 
     @Test
     @Timeout(30)
-    void shippedFsyncFileCreatesPersistedTopic() throws Exception {
+    void shippedPersistedFileCreatesPersistedTopic() throws Exception {
         int port = Integer.parseInt(System.getenv("IGGY_DRIVER_TEST_PORT"));
-        String stream = "driver-fsync-" + UUID.randomUUID();
+        String stream = "driver-persisted-" + UUID.randomUUID();
         String topic = "messages";
-        String shipped = Files.readString(Path.of("iggy-fsync.yaml"));
-        assertTrue(shipped.contains("port: 8090") && shipped.contains("streamName: omb"));
-        Path configuration = directory.resolve("fsync.yaml");
+        String shipped = Files.readString(Path.of("iggy-cluster-persisted.yaml"));
+        assertTrue(shipped.contains("\"127.0.0.1:8090\"") && shipped.contains("streamName: omb"));
+        Path configuration = directory.resolve("persisted.yaml");
         Files.writeString(
                 configuration,
                 shipped
-                        .replace("port: 8090", "port: " + port)
+                        .replace("\"127.0.0.1:8090\"", "\"127.0.0.1:" + port + "\"")
                         .replace("streamName: omb", "streamName: " + stream));
         try (IggyBenchmarkDriver driver = new IggyBenchmarkDriver()) {
             driver.initialize(configuration.toFile(), mock(StatsLogger.class));

@@ -1,32 +1,29 @@
-# Fork of the OpenMessaging Benchmark Framework that uses sapmachine 17 docker image
+# OpenMessaging Benchmark with Apache Iggy
 
-This fork is used to update the outdated offical docker hub image openmessaging/openmessaging-benchmark with sapmachine:17.
-Find more in [./docker/README.md](./docker/README.md).
-
-[![Build](https://github.com/openmessaging/benchmark/actions/workflows/pr-build-and-test.yml/badge.svg)](https://github.com/openmessaging/benchmark/actions/workflows/pr-build-and-test.yml)
 [![License](https://img.shields.io/badge/license-Apache%202-4EB1BA.svg)](https://www.apache.org/licenses/LICENSE-2.0.html)
 
-**Notice：** We do not consider or plan to release any unilateral test results based on this standard. For reference, you can purchase server tests on the cloud by yourself.
+This repository is a fork of the [OpenMessaging Benchmark](https://github.com/openmessaging/benchmark) (OMB) framework.
+It adds a driver for [Apache Iggy](https://iggy.apache.org/) and the workloads of the Iggy benchmark suite.
+The [Iggy benchmark dashboard](https://benchmarks.iggy.apache.org/omb) shows the published runs of that suite.
 
-This repository houses user-friendly, cloud-ready benchmarking suites for the following messaging platforms:
+## What the fork adds
 
-* [Apache ActiveMQ Artemis](https://activemq.apache.org/components/artemis/)
-* [Apache Bookkeeper](https://bookkeeper.apache.org)
-* [Apache Iggy](https://iggy.apache.org/)
-* [Apache Kafka](https://kafka.apache.org)
-* [Apache Pulsar](https://pulsar.apache.org)
-* [Apache RocketMQ](https://rocketmq.apache.org)
-* Generic [JMS](https://javaee.github.io/jms-spec/)
-* [KoP (Kafka-on-Pulsar)](https://github.com/streamnative/kop)
-* [NATS JetStream](https://docs.nats.io/nats-concepts/jetstream)
-* [NATS Streaming (STAN)](https://docs.nats.io/legacy/stan/intro)
-* [NSQ](https://nsq.io)
-* [Pravega](https://pravega.io/)
-* [RabbitMQ](https://www.rabbitmq.com/)
-* [Redis](https://redis.com/)
-* [MQTT](https://mqtt.org/)
+|                                  Path                                  |                                                    Content                                                     |
+|------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------|
+| [`driver-iggy`](driver-iggy/README.md)                                 | The Iggy driver. It connects over TCP through the Iggy Java SDK 0.10.0 and needs `iggy-server` 0.10.0 or later |
+| [`driver-iggy/iggy-cluster*.yaml`](driver-iggy/README.md#driver-files) | The two driver files of the suite: `Iggy` and `Iggy-persisted`                                                 |
+| [`workloads/iggy`](workloads/iggy/README.md)                           | The 25 workloads of the suite                                                                                  |
+| `bin/benchmark-worker`                                                 | A JVM property for the copy of netty that the Iggy driver shades                                               |
+| `driver-kafka`                                                         | `kafka-clients` 4.4.0, and a fix that lets the coordinator process exit after a Kafka run                      |
 
-> More details could be found at the [official documentation](http://openmessaging.cloud/docs/benchmarks/).
+The benchmark framework schedules the load and records the latencies for every driver.
+Its code is the code of upstream commit `5b1fa70`.
+The fork adds the Iggy driver to its dependencies, and five of its files differ only in formatting.
+
+## Run the Iggy driver
+
+The [driver guide](driver-iggy/README.md#running-against-a-local-server) shows how to build the distribution and run a workload against a local server.
+It also describes every driver key and how the driver maps the benchmark onto Iggy.
 
 ## Build
 
@@ -46,6 +43,29 @@ Common build actions:
 | Skip Spotless formatting check  | `mvn clean verify -Dspotless.check.skip` |
 | Format code                     | `mvn spotless:apply`                     |
 | Generate license headers        | `mvn license:format`                     |
+
+[docker/README.md](docker/README.md) shows how to build a container image.
+
+## Other drivers
+
+The fork keeps the drivers of upstream OMB:
+
+* [Apache ActiveMQ Artemis](https://activemq.apache.org/components/artemis/)
+* [Apache Bookkeeper](https://bookkeeper.apache.org)
+* [Apache Kafka](https://kafka.apache.org)
+* [Apache Pulsar](https://pulsar.apache.org)
+* [Apache RocketMQ](https://rocketmq.apache.org)
+* Generic [JMS](https://javaee.github.io/jms-spec/)
+* [KoP (Kafka-on-Pulsar)](https://github.com/streamnative/kop)
+* [NATS JetStream](https://docs.nats.io/nats-concepts/jetstream)
+* [NATS Streaming (STAN)](https://docs.nats.io/legacy/stan/intro)
+* [NSQ](https://nsq.io)
+* [Pravega](https://pravega.io/)
+* [RabbitMQ](https://www.rabbitmq.com/)
+* [Redis](https://redis.com/)
+* [MQTT](https://mqtt.org/)
+
+The [OMB documentation](http://openmessaging.cloud/docs/benchmarks/) describes the framework and these drivers.
 
 ## License
 

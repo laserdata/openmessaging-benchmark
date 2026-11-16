@@ -1,0 +1,33 @@
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Cell S-800 of the load sweep. Shape pp-12: 12 topics with one partition each, one producer and
+# one consumer per topic. 800,000 messages of 1000 B per second. The suite runs it with
+# iggy-cluster.yaml and with iggy-cluster-persisted.yaml.
+name: omb-pp-12-800 / 12 topics x 1 partition / 1p 1c per topic / 1000 B / 800 MB/s
+
+topics: 12
+partitionsPerTopic: 1
+keyDistributor: "NO_KEY"
+useRandomizedPayloads: true
+randomBytesRatio: 0.5
+randomizedPayloadPoolSize: 1000
+messageSize: 1000
+subscriptionsPerTopic: 1
+consumerPerSubscription: 1
+producersPerTopic: 1
+producerRate: 800000
+consumerBacklogSizeGB: 0
+warmupDurationMinutes: 1
+testDurationMinutes: 3

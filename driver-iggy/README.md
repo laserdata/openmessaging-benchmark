@@ -21,9 +21,11 @@ transport, through the Java SDK (`org.apache.iggy:iggy`).
 2. Build the distribution from the repository root. At the current upstream master,
    `benchmark-framework` fails its own spotless and spotbugs checks. Thus the command skips both
    checks for the whole build. `driver-iggy` passes them on its own (`mvn -pl driver-iggy verify`).
+   Always build with `clean`. Without it, Maven can keep an old shaded driver jar, and the archive
+   then mixes classes of two SDK versions.
 
    ```
-   mvn -DskipTests -Dspotless.check.skip=true -Dspotbugs.skip=true install
+   mvn -DskipTests -Dspotless.check.skip=true -Dspotbugs.skip=true clean install
    ```
 3. Unpack the tarball and run the one-minute smoke workload. If you give no `--workers` and the
    working directory has no `workers.yaml`, the benchmark runs one in-process worker.
@@ -31,20 +33,57 @@ transport, through the Java SDK (`org.apache.iggy:iggy`).
    ```
    tar xzf package/target/openmessaging-benchmark-0.0.1-SNAPSHOT-bin.tar.gz
    cd openmessaging-benchmark-0.0.1-SNAPSHOT
-   bin/benchmark --drivers driver-iggy/iggy.yaml driver-iggy/smoke-workload.yaml
+   bin/benchmark --drivers driver-iggy/iggy-cluster.yaml driver-iggy/smoke-workload.yaml
    ```
-4. Run the standard workloads and render the charts. `bin/benchmark` exits 0 also for a failed run.
-   Make sure that the `publishLatency*` and `endToEndLatency*` series in the result JSON are not
-   zero.
+4. Run a workload of the [benchmark suite](#benchmark-suite) with both durabilities and render the
+   charts. `bin/benchmark` exits 0 also for a failed run. Make sure that the `publishLatency*` and
+   `endToEndLatency*` series in the result JSON are not zero.
 
    ```
-   bin/benchmark --drivers driver-iggy/iggy.yaml,driver-iggy/iggy-fsync.yaml \
-       workloads/1-topic-1-partition-1kb.yaml \
-       workloads/max-rate-1-topic-16-partitions-1kb.yaml
+   bin/benchmark --drivers driver-iggy/iggy-cluster.yaml,driver-iggy/iggy-cluster-persisted.yaml \
+       workloads/iggy/omb-pp-12-50.yaml
    bin/create_charts.py *.json
    ```
 
-## Configuration (`iggy.yaml`, `iggy-fsync.yaml`)
+For a cluster, list every node in `hosts` of the driver file. To run producers and consumers on
+other hosts, start `bin/benchmark-worker` on each host and give their addresses to `bin/benchmark`
+with `--workers` or `--workers-file`.
+
+## Driver files
+
+The driver ships two configurations. They differ only in the topic durability:
+
+* `iggy-cluster.yaml` (`name: Iggy`) keeps the server default, `replicated`. The server acknowledges
+  a publish after the replication quorum commits the batch.
+* `iggy-cluster-persisted.yaml` (`name: Iggy-persisted`) sets `persisted`. The acknowledgement also
+  waits until the batch is on stable storage on that quorum.
+
+Both files read with deferred polls, the driver default. Both set `hosts` to `127.0.0.1:8090`. They
+also change these driver defaults:
+
+* `requestTimeoutMs: 10000`, so a dropped request fails inside a run of a few minutes.
+* `producerBatchSize: 10000`, so the 1 MiB byte bound closes most batches, as `batch.size=1048576`
+  does for a Kafka producer. With 100 B messages, the count bound still closes a batch first.
+* `producerMaxInFlightBatches: 5` and `producerMaxPendingBytes: 6291456`: five batches in flight and
+  a 6 MiB byte budget per producer, as a Kafka producer with five requests in flight and
+  `buffer.memory=6291456` has.
+* `consumerAutoCommit: false` with `consumerCommitIntervalMs: 1000`, so every consumer stores the
+  offset of a partition at most once per second.
+
+The comments in `iggy-cluster.yaml` explain each value. OMB writes `name` into the result file name
+and into the result. If you change a value, also change `name`, so that your results do not mix with
+the results of the shipped configuration.
+
+## Benchmark suite
+
+[`workloads/iggy`](../workloads/iggy/README.md) holds the 25 workloads of the Iggy benchmark suite.
+The suite runs every workload with `iggy-cluster.yaml`, and 15 of them also with
+`iggy-cluster-persisted.yaml`. The [Iggy benchmark dashboard](https://benchmarks.iggy.apache.org/omb)
+shows the published runs. Each run there
+has a `setup.toml` file. It records the server and client machines, the kernel parameters of the
+server nodes, the Iggy build and the OMB build.
+
+## Configuration
 
 The keys marked "Deferred" apply only to `consumerPollMode: deferred`. The keys marked "Immediate"
 apply only to `consumerPollMode: immediate`.
@@ -88,7 +127,7 @@ apply only to `consumerPollMode: immediate`.
 | `consumerCommitIntervalMs`        | `0`                 | With `consumerAutoCommit: false`, the shortest time between two offset stores of one partition. `0` stores after every non-empty read           |
 
 Unknown keys fail the run at start-up (the framework's `name` and `driverClass` are allowed). Thus
-a misspelled key cannot silently run with the default. Invalid deferred settings, for example a
+a misspelled key cannot silently run with the default. Invalid deferred values, for example a
 `consumerPollMinCount` above `consumerPollSize`, also fail the run at start-up.
 
 ## TLS
@@ -131,7 +170,7 @@ shows `tls=...`. TLS costs throughput and latency, so compare TLS results only w
   requested and the effective options next to "Created topic". At close, the driver deletes the
   topics that the run created, so repeated runs do not fill the disk. `deleteTopicsOnClose: false`
   keeps them.
-* Durability cells. `iggy-fsync.yaml` sets `durability: "persisted"`. Then every publish
+* Durability cells. `iggy-cluster-persisted.yaml` sets `durability: "persisted"`. Then every publish
   acknowledgement waits until the batch is on stable storage at the replication quorum. On one
   node, that is the local fsync. The default `replicated` acknowledges after the quorum commit,
   without a stable-storage barrier. On one node, that is before the data reaches disk.

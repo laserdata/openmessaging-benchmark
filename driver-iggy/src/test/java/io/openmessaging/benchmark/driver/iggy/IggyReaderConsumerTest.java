@@ -336,7 +336,7 @@ class IggyReaderConsumerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"iggy.yaml", "iggy-fsync.yaml"})
+    @ValueSource(strings = {"iggy-cluster.yaml", "iggy-cluster-persisted.yaml"})
     void shippedDriverFilesUseDeferredPollingAndPassValidation(String file) throws Exception {
         IggyConfig config = shippedConfig(file);
         config.validate();
@@ -346,7 +346,7 @@ class IggyReaderConsumerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"iggy.yaml", "iggy-fsync.yaml"})
+    @ValueSource(strings = {"iggy-cluster.yaml", "iggy-cluster-persisted.yaml"})
     void shippedDriverFilesSetOnlyTopicOptionsTheSdkKnows(String file) throws Exception {
         IggyConfig config = shippedConfig(file);
         Set<String> known =
@@ -361,8 +361,9 @@ class IggyReaderConsumerTest {
     }
 
     @Test
-    void fsyncDriverFileCreatesPersistedTopics() throws Exception {
-        assertEquals("persisted", shippedConfig("iggy-fsync.yaml").topicOptions.get("durability"));
+    void persistedDriverFileCreatesPersistedTopics() throws Exception {
+        assertEquals(
+                "persisted", shippedConfig("iggy-cluster-persisted.yaml").topicOptions.get("durability"));
     }
 
     @Test

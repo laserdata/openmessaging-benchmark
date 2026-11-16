@@ -13,7 +13,7 @@
 #
 
 # One-minute smoke run for the Iggy driver, no warm-up:
-#   bin/benchmark --drivers driver-iggy/iggy.yaml driver-iggy/smoke-workload.yaml
+#   bin/benchmark --drivers driver-iggy/iggy-cluster.yaml driver-iggy/smoke-workload.yaml
 
 name: Iggy smoke / 1 topic / 1 partition / 1Kb / 1 min
 

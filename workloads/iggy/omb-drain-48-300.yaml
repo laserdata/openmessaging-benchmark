@@ -1,0 +1,38 @@
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Cell C-DRAIN, the cold read test. One topic with 48 partitions, 4 producers and one consumer
+# group of 4 consumers. 300,000 messages of 1000 B per second. After the warm-up, OMB pauses the
+# consumers until the producers wrote 200 GiB, about 12 minutes. Then the consumers read the
+# backlog while the producers keep writing. The backlog is larger than the page cache of a node
+# with 128 GiB of memory, so the server reads from disk. testDurationMinutes counts from the end
+# of the drain. The coordinator log gives the drain time ("Completed backlog draining in N s").
+# The aggregated latencies include the time that the backlog builds, so do not compare them. The
+# suite runs it with iggy-cluster.yaml.
+name: omb-drain-48-300 / 1 topic x 48 partitions / 4p 4c / 1000 B / 300 MB/s
+
+topics: 1
+partitionsPerTopic: 48
+keyDistributor: "NO_KEY"
+useRandomizedPayloads: true
+randomBytesRatio: 0.5
+randomizedPayloadPoolSize: 1000
+messageSize: 1000
+subscriptionsPerTopic: 1
+consumerPerSubscription: 4
+producersPerTopic: 4
+producerRate: 300000
+consumerBacklogSizeGB: 200
+warmupDurationMinutes: 1
+testDurationMinutes: 2

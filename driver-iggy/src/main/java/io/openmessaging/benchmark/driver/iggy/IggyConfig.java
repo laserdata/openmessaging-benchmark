@@ -35,7 +35,7 @@ import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.PollOptions;
 
 /**
- * Driver settings read from the driver yaml (see {@code iggy.yaml}).
+ * Driver settings read from the driver yaml (see {@code iggy-cluster.yaml}).
  *
  * <p>Unknown keys fail the run at start-up, so a misspelled key cannot silently fall back to its
  * default. The two framework keys every driver yaml carries are declared here for that reason.

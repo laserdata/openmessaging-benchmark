@@ -1,0 +1,35 @@
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Cell M-4K-FIX of the message size cells. Shape pp-12: 12 topics with one partition each, one
+# producer and one consumer per topic. 246,000 messages of 4 KiB per second. The rate is half of
+# the M-4K-MAX result of iggy-server 0.10.0 on three i4i.4xlarge nodes, 492,710 messages per
+# second, rounded down. On other hardware, set producerRate to half of your M-4K-MAX result and
+# change the MB/s figure in name to match. The suite runs it with iggy-cluster.yaml.
+name: omb-pp-12-4kb-fix / 12 topics x 1 partition / 1p 1c per topic / 4 KiB / 1007.6 MB/s
+
+topics: 12
+partitionsPerTopic: 1
+keyDistributor: "NO_KEY"
+useRandomizedPayloads: true
+randomBytesRatio: 0.5
+randomizedPayloadPoolSize: 1000
+messageSize: 4096
+subscriptionsPerTopic: 1
+consumerPerSubscription: 1
+producersPerTopic: 1
+producerRate: 246000
+consumerBacklogSizeGB: 0
+warmupDurationMinutes: 1
+testDurationMinutes: 3
